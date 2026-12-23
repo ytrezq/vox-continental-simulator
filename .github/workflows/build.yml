@@ -1,0 +1,251 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  PYINSTALLER_VERSION: "6.22.3"
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest Linux image, so that the binary runs with glibc 2.35 and later.
+          # GitHub removes ubuntu-22.04 in April 2027: then use ubuntu-24.04.
+          - { os: ubuntu-22.04, platform: linux-x86_64 }
+          - { os: windows-2022, platform: windows-x86_64 }
+          - { os: macos-15, platform: macos-arm64 }
+          - { os: macos-15-intel, platform: macos-x86_64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install
+        run: python -m pip install -r requirements.txt "pyinstaller==$PYINSTALLER_VERSION"
+
+      - name: Test
+        run: python test_voxsim.py
+
+      - name: Version
+        run: echo "VERSION=$(python voxsim.py --version | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          MSYS_NO_PATHCONV: "1"   # Git Bash must not rewrite the --add-data argument
+        run: |
+          excludes=()
+          for m in tkinter curses sqlite3 ssl _ssl bz2 _bz2 lzma _lzma asyncio multiprocessing \
+                   xml xmlrpc doctest pdb lib2to3 ensurepip setuptools pkg_resources pip yaml pycparser \
+                   scipy.cluster scipy.datasets scipy.differentiate scipy.fft scipy.fftpack \
+                   scipy.integrate scipy.interpolate scipy.io scipy.optimize scipy.signal \
+                   scipy.sparse scipy.spatial scipy.stats; do
+            excludes+=(--exclude-module "$m")
+          done
+          python -m PyInstaller --noconfirm --clean --onefile --console --name voxsim \
+            --add-data "voxsim_data.npz:." --hidden-import secrets "${excludes[@]}" voxsim.py
+
+      - name: Smoke test
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+          import mido
+          import numpy as np
+          import soundfile as sf
+
+          exe = Path("dist", "voxsim.exe" if os.name == "nt" else "voxsim").resolve()
+          version = subprocess.run([exe, "--version"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+          assert version == os.environ["VERSION"], version
+          with tempfile.TemporaryDirectory() as tmp:
+              mid, wav = Path(tmp, "smoke.mid"), Path(tmp, "smoke.wav")
+              track = mido.MidiTrack()
+              for key in (48, 60, 64, 67):
+                  track.append(mido.Message("note_on", note=key, velocity=90, time=0))
+                  track.append(mido.Message("note_off", note=key, velocity=0, time=240))
+              song = mido.MidiFile()
+              song.tracks.append(track)
+              song.save(mid)
+              # run away from the checkout, so that the bundled data file is the one used
+              subprocess.run([exe, mid, "-o", wav], check=True, cwd=tmp)
+              y, rate = sf.read(wav)
+          assert len(y) > rate / 2, "WAV too short"
+          assert np.isfinite(y).all() and np.abs(y).max() > 0.1, "WAV is silent"
+          print(f"ok: {len(y) / rate:.2f} s, peak {np.abs(y).max():.2f}, {exe.stat().st_size / 1e6:.1f} MB")
+
+      - name: Third-party licences
+        shell: python
+        run: |
+          import os, subprocess, sys, sysconfig
+          from importlib import metadata
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          out = ["THIRD-PARTY LICENCES\n\n"
+                 "The voxsim program is under the MIT licence (see LICENSE). The binary also contains\n"
+                 "the software below. libsndfile, mpg123 and LAME are under the LGPL: their source is at\n"
+                 "https://github.com/libsndfile/libsndfile, https://mpg123.org and https://lame.sourceforge.io.\n"
+                 "To use a modified libsndfile, rebuild voxsim from its source with build.yml.\n"]
+
+          def add(title, text):
+              assert text.strip(), title
+              out.append(f"\n{'=' * 78}\n{title}\n{'=' * 78}\n\n{text.strip()}\n")
+
+          # Python itself
+          version = sys.version.split()[0]
+          places = [Path(sysconfig.get_path("stdlib")), Path(sys.base_prefix)]
+          found = [p / n for p in places for n in ("LICENSE.txt", "LICENSE") if (p / n).is_file()]
+          assert found, f"no Python licence in {places}"
+          add(f"Python {version}", found[0].read_text(encoding="utf-8", errors="replace"))
+
+          # Python packages
+          names = ("LICEN", "COPYING", "NOTICE")
+          for package in ("numpy", "scipy", "soundfile", "mido", "packaging", "cffi",
+                          "typing_extensions", "pyinstaller"):
+              dist = metadata.distribution(package)
+              files = [f for f in dist.files if f.parts[0].endswith(".dist-info")
+                       and any(n in f.name.upper() for n in names)]
+              assert files, f"no licence file in {package}"
+              title = f"{package} {dist.version}" + (" (bootloader)" if package == "pyinstaller" else "")
+              for f in sorted(files, key=str):
+                  add(f"{title}: {f.name if len(files) == 1 else f.as_posix().split('/', 1)[1]}",
+                      f.locate().read_text(encoding="utf-8", errors="replace"))
+
+          # libsndfile, shipped inside the soundfile package, and the codecs linked into it
+          import _soundfile_data
+          add("libsndfile (also the licence of mpg123 and LAME, linked into it)",
+              Path(_soundfile_data.__file__).with_name("COPYING").read_text(encoding="utf-8", errors="replace"))
+          add("FLAC, Ogg, Vorbis and Opus (linked into libsndfile)", """\
+          FLAC:   Copyright (C) 2000-2009 Josh Coalson
+                  Copyright (C) 2011-2025 Xiph.Org Foundation
+          Ogg:    Copyright (c) 2002, Xiph.org Foundation
+          Vorbis: Copyright (c) 2002-2020 Xiph.org Foundation
+          Opus:   Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+                  Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding,
+                  Erik de Castro Lopo, Mozilla, Amazon
+
+          Redistribution and use in source and binary forms, with or without
+          modification, are permitted provided that the following conditions
+          are met:
+
+          - Redistributions of source code must retain the above copyright
+          notice, this list of conditions and the following disclaimer.
+
+          - Redistributions in binary form must reproduce the above copyright
+          notice, this list of conditions and the following disclaimer in the
+          documentation and/or other materials provided with the distribution.
+
+          - Neither the name of the Xiph.Org Foundation nor the names of its
+          contributors (for Opus: neither the name of Internet Society, IETF or
+          IETF Trust, nor the names of specific contributors) may be used to
+          endorse or promote products derived from this software without specific
+          prior written permission.
+
+          THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+          ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+          LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+          A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR
+          CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+          EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+          PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+          PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+          LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+          NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+          SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+          """)
+
+          # Shared libraries taken from the build system
+          exe = Path("dist", "voxsim.exe" if os.name == "nt" else "voxsim")
+          libs = sorted(n for n in CArchiveReader(str(exe)).toc if "/" not in n and "\\" not in n
+                        and (".so" in n or n.lower().endswith((".dll", ".dylib"))))
+          print("libraries at the top level of the binary:", *libs)
+          if sys.platform == "linux":
+              packages = set()
+              for lib in libs:
+                  if lib.startswith("libpython"):
+                      continue
+                  r = subprocess.run(["dpkg-query", "-S", f"*/{lib}"], capture_output=True, text=True)
+                  packages |= {line.split(":")[0] for line in r.stdout.splitlines()}
+              for package in sorted(packages):
+                  notice = Path("/usr/share/doc", package, "copyright")
+                  if notice.is_file():
+                      add(f"{package} (system library)", notice.read_text(encoding="utf-8", errors="replace"))
+
+          Path("THIRD-PARTY-LICENSES.txt").write_text("".join(out), encoding="utf-8")
+          print(*(s.split("\n")[2] for s in out[1:]), sep="\n")
+
+      - name: Package
+        shell: python
+        run: |
+          import os, tarfile, zipfile
+          from pathlib import Path
+
+          name = f"voxsim-{os.environ['VERSION']}-{os.environ['PLATFORM']}"
+          windows = os.name == "nt"
+          files = [Path("dist", "voxsim.exe" if windows else "voxsim"),
+                   Path("README.md"), Path("LICENSE"), Path("THIRD-PARTY-LICENSES.txt")]
+          Path("release").mkdir()
+          if windows:
+              with zipfile.ZipFile(f"release/{name}.zip", "w", zipfile.ZIP_DEFLATED) as z:
+                  for f in files:
+                      z.write(f, f"{name}/{f.name}")
+          else:
+              def owner(info):
+                  info.uid = info.gid = 0
+                  info.uname = info.gname = "root"
+                  return info
+              with tarfile.open(f"release/{name}.tar.gz", "w:gz") as t:
+                  for f in files:
+                      t.add(f, f"{name}/{f.name}", filter=owner)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: voxsim-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Checksums and upload
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum -- voxsim-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" voxsim-* SHA256SUMS.txt --clobber
